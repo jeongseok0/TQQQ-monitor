@@ -300,10 +300,12 @@ st.caption(f"기준 데이터: Yahoo Finance 일봉 | 조회 시각: {kst_now}")
 
 st.divider()
 
-# --- 11. 줌인 캔들차트 & 자동 상/하단 추세선 (삼각수렴 판별) ---
+st.divider()
+
+# --- 11. 줌인 캔들차트 & 외곽 캡(상·하단 추세선) ---
 st.subheader("🔍 QQQ 줌인 차트 (상·하단 추세선)")
 
-period_map = {"1개월 (22일)": 22, "2개월 (42일)": 42, "3개월 (63일)": 63}
+period_map = {"1개월 (22일)": 22, "3개월 (63일)": 63, "6개월 (126일)": 126}
 selected_label = st.radio(
     "확대 기간 선택",
     list(period_map.keys()),
@@ -314,44 +316,47 @@ selected_label = st.radio(
 n_days = period_map[selected_label]
 zoom_df = qqq.tail(n_days).copy()
 
-# 스윙 고점/저점 탐지 및 추세선 계산 함수
-def calc_trendlines(df: pd.DataFrame, order: int = 3):
-    highs = df["High"].values
-    lows = df["Low"].values
-    n = len(df)
+# 캔들을 관통하지 않는 최적 외곽 추세선(Upper / Lower Cap) 계산
+def calc_envelope_cap(values: np.ndarray, mode: str = "upper"):
+    n = len(values)
     x_all = np.arange(n)
 
-    # 좌우 order일보다 높거나 낮은 국소 고점/저점 탐색
-    swing_high_idx = [
-        i for i in range(order, n - order)
-        if highs[i] == np.max(highs[i - order : i + order + 1])
-    ]
-    swing_low_idx = [
-        i for i in range(order, n - order)
-        if lows[i] == np.min(lows[i - order : i + order + 1])
-    ]
+    # 1) 상단/하단 볼록 껍질(Convex Hull) 구성
+    hull = []
+    for i in range(n):
+        while len(hull) >= 2:
+            i1, i2 = hull[-2], hull[-1]
+            # (i1 -> i2) 기울기와 (i2 -> i) 기울기 비교
+            cross = (i2 - i1) * (values[i] - values[i1]) - (values[i2] - values[i1]) * (i - i1)
+            if (mode == "upper" and cross >= 0) or (mode == "lower" and cross <= 0):
+                hull.pop()
+            else:
+                break
+        hull.append(i)
 
-    # 스윙 포인트가 2개 미만이면 구간을 반으로 나눠 각 구간의 최고/최저점 사용
-    if len(swing_high_idx) < 2:
-        mid = n // 2
-        swing_high_idx = [int(np.argmax(highs[:mid])), mid + int(np.argmax(highs[mid:]))]
-    if len(swing_low_idx) < 2:
-        mid = n // 2
-        swing_low_idx = [int(np.argmin(lows[:mid])), mid + int(np.argmin(lows[mid:]))]
+    # 2) 외곽선 후보 중 전체 캔들과의 빈 공간(평균 거리)이 가장 작은 최적의 캡 선택
+    best_line = None
+    best_slope = 0.0
+    best_anchors = (0, n - 1)
+    min_gap = float("inf")
 
-    # 최근 3개 스윙 포인트 기준으로 추세선(1차 직선) 계산
-    hi_idx = np.array(swing_high_idx[-3:])
-    lo_idx = np.array(swing_low_idx[-3:])
+    for k in range(len(hull) - 1):
+        i1, i2 = hull[k], hull[k + 1]
+        slope = (values[i2] - values[i1]) / (i2 - i1)
+        intercept = values[i1] - slope * i1
+        line = slope * x_all + intercept
 
-    hi_slope, hi_intercept = np.polyfit(hi_idx, highs[hi_idx], 1)
-    lo_slope, lo_intercept = np.polyfit(lo_idx, lows[lo_idx], 1)
+        gap = np.mean(line - values) if mode == "upper" else np.mean(values - line)
+        if gap < min_gap:
+            min_gap = gap
+            best_line = line
+            best_slope = slope
+            best_anchors = (i1, i2)
 
-    upper_line = hi_slope * x_all + hi_intercept
-    lower_line = lo_slope * x_all + lo_intercept
+    return best_line, best_slope, best_anchors
 
-    return upper_line, lower_line, hi_slope, lo_slope, hi_idx, lo_idx
-
-upper_line, lower_line, hi_slope, lo_slope, hi_idx, lo_idx = calc_trendlines(zoom_df, order=3)
+upper_line, hi_slope, hi_anchors = calc_envelope_cap(zoom_df["High"].values, mode="upper")
+lower_line, lo_slope, lo_anchors = calc_envelope_cap(zoom_df["Low"].values, mode="lower")
 
 # 추세선 기울기 기반 패턴 자동 판별 (일평균 % 변화율 기준)
 avg_price = zoom_df["Close"].mean()
@@ -374,7 +379,6 @@ else:
 
 st.info(pattern_msg)
 
-# 주말 공백 제거를 위해 문자열 날짜 축 사용
 x_dates = zoom_df.index.strftime("%m/%d")
 
 fig_zoom = go.Figure()
@@ -393,7 +397,7 @@ fig_zoom.add_trace(
     )
 )
 
-# 상단 저항 추세선 (위 캡)
+# 상단 저항 캡
 fig_zoom.add_trace(
     go.Scatter(
         x=x_dates,
@@ -404,7 +408,18 @@ fig_zoom.add_trace(
     )
 )
 
-# 하단 지지 추세선 (아래 캡)
+# 상단 기준 고점 표시
+fig_zoom.add_trace(
+    go.Scatter(
+        x=[x_dates[hi_anchors[0]], x_dates[hi_anchors[1]]],
+        y=[zoom_df["High"].iloc[hi_anchors[0]], zoom_df["High"].iloc[hi_anchors[1]]],
+        mode="markers",
+        marker=dict(color="#dc2626", size=8),
+        showlegend=False,
+    )
+)
+
+# 하단 지지 캡
 fig_zoom.add_trace(
     go.Scatter(
         x=x_dates,
@@ -415,7 +430,18 @@ fig_zoom.add_trace(
     )
 )
 
-# 20일 이평선 함께 표시
+# 하단 기준 저점 표시
+fig_zoom.add_trace(
+    go.Scatter(
+        x=[x_dates[lo_anchors[0]], x_dates[lo_anchors[1]]],
+        y=[zoom_df["Low"].iloc[lo_anchors[0]], zoom_df["Low"].iloc[lo_anchors[1]]],
+        mode="markers",
+        marker=dict(color="#16a34a", size=8),
+        showlegend=False,
+    )
+)
+
+# 20일 이평선
 fig_zoom.add_trace(
     go.Scatter(
         x=x_dates,
