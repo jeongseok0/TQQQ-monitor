@@ -297,3 +297,141 @@ st.plotly_chart(fig, use_container_width=True)
 
 kst_now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
 st.caption(f"기준 데이터: Yahoo Finance 일봉 | 조회 시각: {kst_now}")
+
+st.divider()
+
+# --- 11. 줌인 캔들차트 & 자동 상/하단 추세선 (삼각수렴 판별) ---
+st.subheader("🔍 QQQ 줌인 차트 (상·하단 추세선)")
+
+period_map = {"1개월 (22일)": 22, "2개월 (42일)": 42, "3개월 (63일)": 63}
+selected_label = st.radio(
+    "확대 기간 선택",
+    list(period_map.keys()),
+    index=1,
+    horizontal=True,
+    label_visibility="collapsed",
+)
+n_days = period_map[selected_label]
+zoom_df = qqq.tail(n_days).copy()
+
+# 스윙 고점/저점 탐지 및 추세선 계산 함수
+def calc_trendlines(df: pd.DataFrame, order: int = 3):
+    highs = df["High"].values
+    lows = df["Low"].values
+    n = len(df)
+    x_all = np.arange(n)
+
+    # 좌우 order일보다 높거나 낮은 국소 고점/저점 탐색
+    swing_high_idx = [
+        i for i in range(order, n - order)
+        if highs[i] == np.max(highs[i - order : i + order + 1])
+    ]
+    swing_low_idx = [
+        i for i in range(order, n - order)
+        if lows[i] == np.min(lows[i - order : i + order + 1])
+    ]
+
+    # 스윙 포인트가 2개 미만이면 구간을 반으로 나눠 각 구간의 최고/최저점 사용
+    if len(swing_high_idx) < 2:
+        mid = n // 2
+        swing_high_idx = [int(np.argmax(highs[:mid])), mid + int(np.argmax(highs[mid:]))]
+    if len(swing_low_idx) < 2:
+        mid = n // 2
+        swing_low_idx = [int(np.argmin(lows[:mid])), mid + int(np.argmin(lows[mid:]))]
+
+    # 최근 3개 스윙 포인트 기준으로 추세선(1차 직선) 계산
+    hi_idx = np.array(swing_high_idx[-3:])
+    lo_idx = np.array(swing_low_idx[-3:])
+
+    hi_slope, hi_intercept = np.polyfit(hi_idx, highs[hi_idx], 1)
+    lo_slope, lo_intercept = np.polyfit(lo_idx, lows[lo_idx], 1)
+
+    upper_line = hi_slope * x_all + hi_intercept
+    lower_line = lo_slope * x_all + lo_intercept
+
+    return upper_line, lower_line, hi_slope, lo_slope, hi_idx, lo_idx
+
+upper_line, lower_line, hi_slope, lo_slope, hi_idx, lo_idx = calc_trendlines(zoom_df, order=3)
+
+# 추세선 기울기 기반 패턴 자동 판별 (일평균 % 변화율 기준)
+avg_price = zoom_df["Close"].mean()
+hi_pct = (hi_slope / avg_price) * 100
+lo_pct = (lo_slope / avg_price) * 100
+flat_th = 0.04  # 횡보 판정 기준
+
+if hi_pct < -flat_th and lo_pct > flat_th:
+    pattern_msg = "🔺 **대칭 삼각수렴 진행 중** — 변동성 축소, 조만간 상·하방 큰 방향성 출현 주의"
+elif abs(hi_pct) <= flat_th and lo_pct > flat_th:
+    pattern_msg = "📈 **상승 삼각형 (Ascending Triangle)** — 저점이 높아지며 상단 저항 돌파 시도"
+elif hi_pct < -flat_th and abs(lo_pct) <= flat_th:
+    pattern_msg = "📉 **하락 삼각형 (Descending Triangle)** — 고점이 낮아지며 하단 지지 이탈 주의"
+elif hi_pct > flat_th and lo_pct > flat_th:
+    pattern_msg = "🟢 **상승 채널 유지 중** — 하단 지지선 부근 눌림목 매수 유리"
+elif hi_pct < -flat_th and lo_pct < -flat_th:
+    pattern_msg = "🔴 **하락 채널 진행 중** — 상단 저항선 돌파 전까지 보수적 대응"
+else:
+    pattern_msg = "↔️ **박스권 횡보 구간** — 상단 저항 매도 / 하단 지지 매수 대응"
+
+st.info(pattern_msg)
+
+# 주말 공백 제거를 위해 문자열 날짜 축 사용
+x_dates = zoom_df.index.strftime("%m/%d")
+
+fig_zoom = go.Figure()
+
+# 캔들차트
+fig_zoom.add_trace(
+    go.Candlestick(
+        x=x_dates,
+        open=zoom_df["Open"],
+        high=zoom_df["High"],
+        low=zoom_df["Low"],
+        close=zoom_df["Close"],
+        name="QQQ",
+        increasing_line_color="#16a34a",
+        decreasing_line_color="#dc2626",
+    )
+)
+
+# 상단 저항 추세선 (위 캡)
+fig_zoom.add_trace(
+    go.Scatter(
+        x=x_dates,
+        y=upper_line,
+        mode="lines",
+        name="상단 저항선",
+        line=dict(color="#dc2626", width=2, dash="dash"),
+    )
+)
+
+# 하단 지지 추세선 (아래 캡)
+fig_zoom.add_trace(
+    go.Scatter(
+        x=x_dates,
+        y=lower_line,
+        mode="lines",
+        name="하단 지지선",
+        line=dict(color="#16a34a", width=2, dash="dash"),
+    )
+)
+
+# 20일 이평선 함께 표시
+fig_zoom.add_trace(
+    go.Scatter(
+        x=x_dates,
+        y=zoom_df["SMA20"],
+        mode="lines",
+        name="20일선",
+        line=dict(color="#2563eb", width=1.2),
+    )
+)
+
+fig_zoom.update_layout(
+    height=380,
+    margin=dict(l=10, r=10, t=20, b=10),
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    xaxis_rangeslider_visible=False,
+    xaxis=dict(nticks=8),
+)
+
+st.plotly_chart(fig_zoom, use_container_width=True)
